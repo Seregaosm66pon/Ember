@@ -1,0 +1,7 @@
+/target/
+/*.exe
+/.env
+/.env.*
+/workspace.json
+/dist/
+*.pdb
