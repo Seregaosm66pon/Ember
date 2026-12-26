@@ -138,13 +138,15 @@ fn get<T: serde::de::DeserializeOwned>(a: &ureq::Agent, path: &str, token: &str)
             .map_err(http_error)?,
     )
 }
-pub fn picture(kind: &str, id: &str, hash: &str) -> Option<Vec<u8>> {
+pub fn cdn() -> Option<ureq::Agent> {
+    agent_for("cdn.discordapp.com").ok()
+}
+pub fn picture(agent: &ureq::Agent, kind: &str, id: &str, hash: &str) -> Option<Vec<u8>> {
     if !valid_id(id) || !hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return None;
     }
     let mut buf = Vec::new();
-    agent_for("cdn.discordapp.com")
-        .ok()?
+    agent
         .get(&format!(
             "https://cdn.discordapp.com/{kind}/{id}/{hash}.png?size=64"
         ))
@@ -214,7 +216,7 @@ fn load_account(a: &ureq::Agent, token: &str, client_id: String) -> Result<Accou
     let avatar = user
         .avatar
         .as_ref()
-        .and_then(|hash| picture("avatars", &user.id, hash));
+        .and_then(|hash| picture(&cdn()?, "avatars", &user.id, hash));
     Ok(Account {
         user,
         guilds,

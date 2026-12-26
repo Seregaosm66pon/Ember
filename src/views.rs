@@ -1,5 +1,12 @@
 use super::*;
 const PORTAL: &str = "https://discord.com/developers/applications";
+
+#[derive(Clone)]
+enum Jump {
+    Page(Page),
+    Chat(Destination),
+}
+
 impl Ember {
     pub fn sidebar(&mut self, ui: &mut Ui, w: f32, h: f32) {
         let signed = self.account.is_some();
@@ -23,11 +30,17 @@ impl Ember {
             ScrollArea::vertical().show(&mut list, |ui| {
                 for (i, g) in a.guilds.iter().enumerate() {
                     let (r, _) = ui.allocate_exact_size(vec2(rail, 40.), Sense::hover());
+                    if !ui.is_rect_visible(r) {
+                        continue;
+                    }
                     let res = hit(ui, r, i).on_hover_text(&g.name);
                     if res.clicked() {
                         next = Some(Page::Server(i));
                     }
-                    if self.page == Page::Server(i) || res.hovered() {
+                    if self.page == Page::Server(i)
+                        || self.page == Page::Webhook(i)
+                        || res.hovered()
+                    {
                         fill(ui, rect(-3., r.top() + 7., 6., 26.), 3., FG);
                     }
                     avatar(
@@ -114,6 +127,9 @@ impl Ember {
                     continue;
                 }
                 let (r, _) = ui.allocate_exact_size(vec2(width, 34.), Sense::hover());
+                if !ui.is_rect_visible(r) {
+                    continue;
+                }
                 let res = hit(ui, r, i).on_hover_text(&c.name);
                 if on || res.hovered() {
                     fill(ui, r, 5., if on { rgb(52, 52, 55) } else { CARD });
@@ -218,7 +234,7 @@ impl Ember {
         let (icon, title) = match self.page {
             Page::Home => ("\u{e902}", "My servers"),
             Page::Local(i) => ("", self.data.channels[i].name.as_str()),
-            Page::Server(i) => (
+            Page::Server(i) | Page::Webhook(i) => (
                 "\u{e902}",
                 self.account.as_ref().unwrap().guilds[i].name.as_str(),
             ),
@@ -237,7 +253,7 @@ impl Ember {
             FG,
         );
         fill(ui, rect(x, 51., r.width(), 1.), 0., LINE);
-        if !matches!(self.page, Page::Server(_)) {
+        if !matches!(self.page, Page::Server(_) | Page::Webhook(_)) {
             let search = rect(r.right() - 226., 11., 177., 30.);
             let field = input(ui, search, "filter", &mut self.search, "Search", false);
             if !self.help
@@ -287,8 +303,16 @@ impl Ember {
         let scale = target * 760. / 510.;
         let crop = vec2(1_f32.min(scale), 1_f32.min(1. / scale));
         let uv = Rect::from_center_size(pos2(0.5, 0.5), crop);
-        ui.painter()
-            .image(self.poster.id(), poster, uv, Color32::WHITE);
+        let texture = self.poster.get_or_insert_with(|| {
+            let image = pictures::decode_png(
+                include_bytes!(concat!(env!("OUT_DIR"), "/flight.png")),
+                1024,
+            )
+            .expect("valid embedded artwork");
+            ui.ctx()
+                .load_texture("flight", image, TextureOptions::LINEAR)
+        });
+        ui.painter().image(texture.id(), poster, uv, Color32::WHITE);
         let ink = rgb(24, 24, 26);
         let wordmark = rect(25., 22., 119., 43.);
         let tx = FontId::new(30., FontFamily::Name("display".into()));
@@ -371,7 +395,8 @@ impl Ember {
         if response.changed() {
             self.error.clear();
         }
-        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let enter =
+            ui.is_enabled() && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let pending = self.task.is_some();
         let title = if pending {
             "Cancel sign-in"
@@ -461,8 +486,49 @@ impl Ember {
                 false,
             );
         }
-        let bottom = rect(x, r.bottom() - 85., w, 55.);
-        fill(ui, rect(x, bottom.top(), w, 1.), 0., LINE);
+        let bottom = rect(x, r.bottom() - 65., w, 43.);
+        let chat = bottom.translate(vec2(0., -44.));
+        fill(ui, rect(x, chat.top() - 4., w, 1.), 0., LINE);
+        let open = hit(ui, chat, "open-discord")
+            .on_hover_text("Use Discord in your browser. Ctrl+K opens channel links.");
+        let color = if open.hovered() || open.has_focus() {
+            FG
+        } else {
+            DIM
+        };
+        glyph(
+            ui,
+            pos2(x + 10., chat.center().y + 3.),
+            "\u{e8bd}",
+            16.,
+            color,
+        );
+        label(
+            ui,
+            x + 32.,
+            chat.center().y + 2.,
+            "Open Discord",
+            15.,
+            color,
+            true,
+        );
+        ui.painter().text(
+            pos2(chat.right() - 24., chat.center().y + 2.),
+            Align2::RIGHT_CENTER,
+            "In browser",
+            font(13., false),
+            MUTED,
+        );
+        glyph(
+            ui,
+            pos2(chat.right() - 7., chat.center().y + 3.),
+            "\u{e8a7}",
+            12.,
+            color,
+        );
+        if open.clicked() {
+            self.open_chat(Ok(Destination::inbox()), Client::Browser);
+        }
         let local = hit(ui, bottom, "offline");
         let text = if local.hovered() || local.has_focus() {
             FG
@@ -503,139 +569,6 @@ impl Ember {
             self.switch(Page::Local(0));
         }
     }
-    pub fn servers(&mut self, ui: &mut Ui, r: Rect) {
-        let a = self.account.as_ref().unwrap();
-        let mut sub = child(ui, r.shrink(24.), "servers-main");
-        let mut next = None;
-        ScrollArea::vertical().show(&mut sub, |ui| {
-            let width = ui.available_width() - 12.;
-            let (head, _) = ui.allocate_exact_size(vec2(width, 110.), Sense::hover());
-            fill(ui, rect(head.left(), head.bottom(), width, 1.), 0., LINE);
-            let p = head.min;
-            avatar(
-                ui,
-                rect(p.x + 18., p.y + 21., 68., 68.),
-                &a.user.username,
-                self.pictures.get("me"),
-                0,
-            );
-            label(
-                ui,
-                p.x + 106.,
-                p.y + 39.,
-                a.user.global_name.as_ref().unwrap_or(&a.user.username),
-                22.,
-                FG,
-                true,
-            );
-            label(
-                ui,
-                p.x + 106.,
-                p.y + 72.,
-                &format!("@{}   •   Servers  {}", a.user.username, a.guilds.len()),
-                15.,
-                DIM,
-                false,
-            );
-            ui.add_space(12.);
-            let mut found = false;
-            for (i, g) in a
-                .guilds
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| g.name.to_lowercase().contains(&self.search.to_lowercase()))
-            {
-                found = true;
-                let (row, res) = ui.allocate_exact_size(vec2(width, 66.), Sense::click());
-                let p = row.min;
-                if res.hovered() {
-                    fill(ui, row, 6., CARD);
-                }
-                avatar(
-                    ui,
-                    rect(p.x + 12., p.y + 12., 42., 42.),
-                    &g.name,
-                    self.pictures.get(&g.id),
-                    i,
-                );
-                label(ui, p.x + 70., p.y + 32., &short(&g.name, 38), 16., FG, true);
-                glyph(ui, pos2(row.right() - 26., p.y + 33.), "\u{e76c}", 15., DIM);
-                if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    next = Some(Page::Server(i));
-                }
-            }
-            if !found {
-                ui.label("No servers found.");
-            }
-        });
-        if let Some(page) = next {
-            self.switch(page);
-        }
-    }
-
-    pub fn server_info(&mut self, ui: &mut Ui, r: Rect, i: usize) {
-        let a = self.account.as_ref().unwrap();
-        let g = &a.guilds[i];
-        let x = r.left() + 34.;
-        let y = r.top() + 34.;
-        let w = r.width() - 68.;
-        avatar(
-            ui,
-            rect(x, y, 70., 70.),
-            &g.name,
-            self.pictures.get(&g.id),
-            i,
-        );
-        label(ui, x + 90., y + 20., &short(&g.name, 30), 22., FG, true);
-        label(
-            ui,
-            x + 90.,
-            y + 53.,
-            &format!(
-                "{}   •   {}",
-                if g.owner { "Owner" } else { "Member" },
-                g.id
-            ),
-            14.,
-            DIM,
-            false,
-        );
-        if let (Some(m), Some(p)) = (g.approximate_member_count, g.approximate_presence_count) {
-            label(
-                ui,
-                x,
-                y + 107.,
-                &format!("Members  {m}      Online  {p}"),
-                16.,
-                GREEN,
-                true,
-            );
-        }
-        fill(ui, rect(x, y + 145., w, 1.), 0., LINE);
-        label(ui, x, y + 180., "Post to a channel", 19., FG, true);
-        wrap(
-            ui,
-            rect(x, y + 202., w.min(540.), 80.),
-            "Messages appear under the webhook's name. If Discord does not list this server, check your permissions with a server admin. Channel history is unavailable.",
-            15.,
-            DIM,
-        );
-        if button(ui, rect(x, y + 280., 201., 40.), "Connect webhook", true).clicked()
-            && self.task.is_none()
-        {
-            self.confirm = Some(i);
-        }
-        if button(
-            ui,
-            rect(x + 212., y + 280., 222., 40.),
-            "Open server in Discord",
-            false,
-        )
-        .clicked()
-        {
-            let _ = webbrowser::open(&format!("https://discord.com/channels/{}", g.id));
-        }
-    }
 
     pub fn chat(&mut self, ui: &mut Ui, r: Rect) {
         let page = self.page;
@@ -649,33 +582,61 @@ impl Ember {
         };
         let notes = match page {
             Page::Local(i) => &mut self.data.channels[i].notes,
-            Page::Server(i) => {
-                let info = format!(
-                    "Webhook   •   Channel {}   •   Posts from this session",
-                    self.hooks[&i].channel_id
-                );
+            Page::Webhook(i) => {
+                let info = format!("Webhook   •   Channel {}", self.hooks[&i].channel_id);
                 label(ui, x, y + 18., &info, 14., DIM, false);
+                if link(ui, rect(x + w - 120., y + 3., 120., 30.), "Back to server") {
+                    self.switch(Page::Server(i));
+                    return;
+                }
                 self.posted.entry(i).or_default()
             }
             _ => return,
         };
-        let offset = if local { 15. } else { 39. };
+        self.history.refresh(notes, &self.search, self.pinned);
+        let mut offset = if local { 15. } else { 39. };
+        if self.history.last_page() > 0 {
+            let top = y + offset - 6.;
+            let older = rect(x, top, 82., 28.);
+            let newer = rect(x + w - 164., top, 82., 28.);
+            let latest = rect(x + w - 82., top, 82., 28.);
+            if self.history.page < self.history.last_page() && link(ui, older, "‹ Older") {
+                self.history.page += 1;
+            }
+            if self.history.page > 0 {
+                if link(ui, newer, "Newer ›") {
+                    self.history.page -= 1;
+                }
+                if link(ui, latest, "Latest") {
+                    self.history.page = 0;
+                }
+            }
+            let range = self.history.range();
+            centered(
+                ui,
+                pos2(x + w * 0.5 - 24., top + 14.),
+                &format!(
+                    "{}–{} of {}",
+                    range.start + 1,
+                    range.end,
+                    self.history.count()
+                ),
+                13.,
+                DIM,
+                false,
+            );
+            offset += 34.;
+        }
         let messages = rect(x, y + offset, w, r.height() - offset - 95.);
         let mut sub = child(ui, messages, "messages");
         let mut remove = None;
         let mut changed = false;
         ScrollArea::vertical()
             .stick_to_bottom(true)
-            .id_salt(page)
+            .id_salt((page, self.history.page))
             .show(&mut sub, |ui| {
-                let mut found = false;
-                for (j, n) in notes.iter_mut().enumerate() {
-                    if (self.pinned && !n.pinned)
-                        || !n.body.to_lowercase().contains(&self.search.to_lowercase())
-                    {
-                        continue;
-                    }
-                    found = true;
+                for j in self.history.indices() {
+                    let n = &mut notes[j];
                     let width = ui.available_width() - 12.;
                     let (row, _) = ui.allocate_exact_size(vec2(width, 28.), Sense::hover());
                     label(
@@ -735,7 +696,7 @@ impl Ember {
                     );
                     ui.add_space(9.);
                 }
-                if !found {
+                if self.history.count() == 0 {
                     let p = messages.left_bottom();
                     let filtered = !self.search.is_empty() || self.pinned;
                     let title = if filtered { "No matches" } else { &name };
@@ -810,16 +771,17 @@ impl Ember {
             .clicked();
         let enter =
             edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
-        if enabled && (enter || click) {
+        if ui.is_enabled() && enabled && (enter || click) {
             edit.request_focus();
             match page {
                 Page::Local(_) => {
                     notes.push(Note::new(std::mem::take(draft)));
                     self.pinned = false;
                     self.search.clear();
+                    self.history.page = 0;
                     changed = true;
                 }
-                Page::Server(i) => {
+                Page::Webhook(i) => {
                     let hook = self.hooks[&i].clone();
                     let text = draft.clone();
                     self.start(ui.ctx(), "Posting to Discord…", false, move |_| {
@@ -831,6 +793,7 @@ impl Ember {
             }
         }
         if changed {
+            self.history.invalidate();
             self.save_data();
         }
     }
@@ -853,28 +816,68 @@ impl Ember {
             .show(ctx, |ui| {
                 ui.set_width(440.);
                 let (field, _) = ui.allocate_exact_size(vec2(440., 40.), Sense::hover());
-                let response = input(ui, field, "find", query, "Find a channel or server", false);
+                let response = input(
+                    ui,
+                    field,
+                    "find",
+                    query,
+                    "Search or paste a Discord channel link",
+                    false,
+                );
                 if response.changed() {
                     self.selection = 0;
                 }
                 response.request_focus();
                 let needle = query.trim().trim_start_matches('#').to_lowercase();
-                let mut rows: Vec<_> = self
-                    .data
-                    .channels
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.name.to_lowercase().contains(&needle))
-                    .map(|(i, c)| (Page::Local(i), c.name.as_str()))
-                    .collect();
-                if let Some(a) = &self.account {
+                let server = match self.page {
+                    Page::Server(i) | Page::Webhook(i) if discord::valid_id(&needle) => {
+                        self.account.as_ref().map(|a| a.guilds[i].id.as_str())
+                    }
+                    _ => None,
+                };
+                let mut rows = Vec::new();
+                if let Ok(target) = Destination::parse(query, server) {
+                    let name = match target.channel() {
+                        Some(id) => format!("Channel {id}"),
+                        None => "Open Discord".into(),
+                    };
+                    rows.push((Jump::Chat(target), name));
+                } else {
+                    if let Some(a) = &self.account {
+                        for item in self.data.shortcuts.iter().filter(|s| s.user == a.user.id) {
+                            let Some(guild) = a.guilds.iter().find(|g| g.id == item.guild) else {
+                                continue;
+                            };
+                            let name = format!("{} · {}", item.name, guild.name);
+                            if (needle.is_empty() || name.to_lowercase().contains(&needle))
+                                && discord::valid_id(&item.channel)
+                                && let Ok(dest) = Destination::parse(&item.channel, Some(&guild.id))
+                            {
+                                rows.push((Jump::Chat(dest), name));
+                            }
+                        }
+                    }
                     rows.extend(
-                        a.guilds
+                        self.data
+                            .channels
                             .iter()
                             .enumerate()
-                            .filter(|(_, g)| g.name.to_lowercase().contains(&needle))
-                            .map(|(i, g)| (Page::Server(i), g.name.as_str())),
+                            .filter(|(_, c)| {
+                                needle.is_empty() || c.name.to_lowercase().contains(&needle)
+                            })
+                            .map(|(i, c)| (Jump::Page(Page::Local(i)), c.name.clone())),
                     );
+                    if let Some(a) = &self.account {
+                        rows.extend(
+                            a.guilds
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, g)| {
+                                    needle.is_empty() || g.name.to_lowercase().contains(&needle)
+                                })
+                                .map(|(i, g)| (Jump::Page(Page::Server(i)), g.name.clone())),
+                        );
+                    }
                 }
                 if rows.is_empty() {
                     ui.label("No results");
@@ -887,29 +890,46 @@ impl Ember {
                         self.selection = (self.selection + rows.len() - 1) % rows.len();
                     }
                     self.selection = self.selection.min(rows.len() - 1);
+                    let desktop = ctx.input(|i| i.modifiers.shift);
                     if key(Key::Enter) {
-                        next = Some(rows[self.selection].0);
+                        next = Some((rows[self.selection].0.clone(), desktop));
                     }
-                    ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                    if rows.iter().any(|(jump, _)| matches!(jump, Jump::Chat(_))) {
+                        ui.label(
+                            RichText::new(
+                                "Enter opens your browser  ·  Shift+Enter opens the desktop app",
+                            )
+                            .size(13.)
+                            .color(DIM),
+                        );
+                    }
+                    ScrollArea::vertical().max_height(264.).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
                         for (i, (page, name)) in rows.iter().enumerate() {
                             let (row, res) =
                                 ui.allocate_exact_size(vec2(429., 36.), Sense::click());
                             let selected = self.selection == i;
-                            if selected || res.hovered() {
-                                fill(ui, row, 5., if selected { LINE } else { CARD });
-                            }
                             if selected
                                 && (key(Key::ArrowUp) || key(Key::ArrowDown) || response.changed())
                             {
                                 res.scroll_to_me(None);
                             }
-                            let local = matches!(page, Page::Local(_));
+                            if !ui.is_rect_visible(row) {
+                                continue;
+                            }
+                            if selected || res.hovered() {
+                                fill(ui, row, 5., if selected { LINE } else { CARD });
+                            }
+                            let (symbol, kind) = match page {
+                                Jump::Page(Page::Local(_)) => ("#", "Local"),
+                                Jump::Chat(_) => ("#", "Discord"),
+                                _ => ("@", "Server"),
+                            };
                             label(
                                 ui,
                                 row.left() + 12.,
                                 row.center().y,
-                                if local { "#" } else { "@" },
+                                symbol,
                                 16.,
                                 if selected { HIGHLIGHT } else { DIM },
                                 true,
@@ -927,21 +947,31 @@ impl Ember {
                                 ui,
                                 row.right() - 78.,
                                 row.center().y,
-                                if local { "Local" } else { "Server" },
+                                kind,
                                 12.,
                                 MUTED,
                                 false,
                             );
                             if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                next = Some(*page);
+                                next = Some((page.clone(), desktop));
                             }
                         }
                     });
                 }
             });
-        if let Some(page) = next {
+        if let Some((jump, desktop)) = next {
             self.quick = None;
-            self.switch(page);
+            match jump {
+                Jump::Page(page) => self.switch(page),
+                Jump::Chat(dest) => self.open_chat(
+                    Ok(dest),
+                    if desktop {
+                        Client::Desktop
+                    } else {
+                        Client::Browser
+                    },
+                ),
+            }
         }
     }
     pub fn dialogs(&mut self, ctx: &Context) {
@@ -984,7 +1014,7 @@ impl Ember {
                         ui.painter().text(row.right_center(),Align2::RIGHT_CENTER,key,font(14.,true),HIGHLIGHT);
                     }
                     ui.separator();
-                    ui.label(RichText::new("Local notes stay on this computer. Posts in connected Discord channels appear under the webhook's name.").color(DIM));
+                    ui.label(RichText::new("Paste a Discord channel link into Jump to. Enter opens your browser and Shift+Enter opens the desktop app. Local notes stay on this PC.").color(DIM));
                 }else if self.token_mode{
                     ui.label("Use an OAuth2 access token with the identify and guilds scopes.");
                     ui.label(RichText::new("Keep your token private. Passwords, client secrets, session tokens, and bot tokens are unsupported.").color(DIM));

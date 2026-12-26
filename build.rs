@@ -16,7 +16,9 @@ fn render(asset: &str, width: u32) -> tiny_skia::Pixmap {
 }
 
 fn poster(dir: &std::path::Path) {
-    let mut img = render("assets/flight.svg", 1020);
+    // The poster is about 510 points wide in the default window. A 1.25x
+    // texture stays sharp on scaled displays without a full 2x allocation.
+    let mut img = render("assets/flight.svg", 638);
     // A small fixed noise pattern gives the two inks a printed finish.
     let mut seed = 937_u32;
     for pixel in img.data_mut().as_chunks_mut::<4>().0 {

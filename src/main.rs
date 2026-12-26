@@ -1,12 +1,20 @@
 #![windows_subsystem = "windows"]
+mod channels;
 mod discord;
+mod history;
+mod memory;
+mod pictures;
+#[cfg(feature = "preview")]
+mod preview;
 mod proxy;
+mod servers;
 mod store;
 #[cfg(test)]
 mod tests;
 mod ui;
 mod views;
 
+use channels::{Client, Destination};
 use discord::{Account, Cancel, Hook};
 use eframe::egui::*;
 use std::{
@@ -19,15 +27,28 @@ use ui::*;
 const MARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mark.rgba"));
 
 fn main() -> eframe::Result<()> {
+    // Keep the UI usable even on systems whose policy prevents a quota change.
+    #[cfg(feature = "preview")]
+    if let Ok(mode) = std::env::var("EMBER_PREVIEW")
+        && mode.starts_with("memory-")
+    {
+        if !mode.ends_with("-uncapped") {
+            assert!(
+                memory::apply() && memory::enforced(),
+                "Could not verify the Windows RAM limit"
+            );
+        }
+    } else {
+        memory::apply();
+    }
+    #[cfg(not(feature = "preview"))]
+    memory::apply();
     let size = [1130., 735.];
     #[cfg(feature = "preview")]
-    let size = if std::env::var("EMBER_PREVIEW").is_ok_and(|v| v.contains("small")) {
-        [860., 610.]
-    } else {
-        size
-    };
+    let size = preview::window_size(size);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_active(!cfg!(feature = "preview"))
             .with_title(concat!("Ember ", env!("CARGO_PKG_VERSION")))
             .with_inner_size(size)
             .with_min_inner_size([860., 610.])
@@ -51,6 +72,7 @@ enum Page {
     Home,
     Local(usize),
     Server(usize),
+    Webhook(usize),
 }
 enum Reply {
     SignedIn(Account),
@@ -69,9 +91,9 @@ struct Ember {
     account: Option<Account>,
     hooks: HashMap<usize, Arc<Hook>>,
     posted: HashMap<usize, Vec<Note>>,
-    pictures: HashMap<String, TextureHandle>,
+    pictures: pictures::Pictures,
     logo: TextureHandle,
-    poster: TextureHandle,
+    poster: Option<TextureHandle>,
     page: Page,
     token_mode: bool,
     token: String,
@@ -80,6 +102,11 @@ struct Ember {
     drafts: HashMap<Page, String>,
     search: String,
     pinned: bool,
+    history: history::History,
+    channel_link: String,
+    channel_name: String,
+    #[cfg(test)]
+    opened: Option<String>,
     adding: Option<String>,
     quick: Option<String>,
     selection: usize,
@@ -91,52 +118,42 @@ struct Ember {
     stop_icons: Cancel,
     #[cfg(feature = "preview")]
     preview: Option<String>,
-}
-fn texture(ctx: &Context, key: &str, bytes: &[u8]) -> Option<TextureHandle> {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
-    Some(ctx.load_texture(
-        key,
-        ColorImage::from_rgba_unmultiplied(size, &image),
-        TextureOptions::LINEAR,
-    ))
+    #[cfg(feature = "preview")]
+    preview_frame: usize,
 }
 impl Ember {
     fn new(ctx: &Context) -> Self {
         setup(ctx);
         #[cfg(feature = "preview")]
         let preview = std::env::var("EMBER_PREVIEW").ok();
-        let data = if cfg!(test) {
+        let isolated = cfg!(test);
+        #[cfg(feature = "preview")]
+        let isolated = isolated || preview.is_some();
+        let data = if isolated {
             Ok(Data::default())
         } else {
             Data::load()
         };
         #[cfg(feature = "preview")]
-        let data = if preview.is_some() {
-            Ok(Data::default())
-        } else {
+        let data = data.map(|mut data| {
+            if preview.is_some() {
+                data.client_id.clear();
+            }
             data
-        };
+        });
         Self {
             read_only: data.is_err(),
             data: data.unwrap_or_default(),
             account: None,
             hooks: HashMap::new(),
             posted: HashMap::new(),
-            pictures: HashMap::new(),
+            pictures: pictures::Pictures::default(),
             logo: ctx.load_texture(
                 "logo",
                 ColorImage::from_rgba_premultiplied([64, 64], MARK),
                 TextureOptions::LINEAR,
             ),
-            poster: texture(
-                ctx,
-                "flight",
-                include_bytes!(concat!(env!("OUT_DIR"), "/flight.png")),
-            )
-            .unwrap(),
+            poster: None,
             page: Page::Home,
             token_mode: false,
             token: String::new(),
@@ -145,6 +162,11 @@ impl Ember {
             drafts: HashMap::new(),
             search: String::new(),
             pinned: false,
+            history: history::History::default(),
+            channel_link: String::new(),
+            channel_name: String::new(),
+            #[cfg(test)]
+            opened: None,
             adding: None,
             quick: None,
             selection: 0,
@@ -156,9 +178,15 @@ impl Ember {
             stop_icons: Cancel::default(),
             #[cfg(feature = "preview")]
             preview,
+            #[cfg(feature = "preview")]
+            preview_frame: 0,
         }
     }
     fn save_data(&mut self) {
+        #[cfg(feature = "preview")]
+        if self.preview.is_some() {
+            return;
+        }
         if cfg!(test) {
             return;
         }
@@ -171,8 +199,27 @@ impl Ember {
         self.page = page;
         self.search.clear();
         self.pinned = false;
+        self.history = history::History::default();
+        self.channel_link.clear();
+        self.channel_name.clear();
         self.error.clear();
         self.token.clear();
+    }
+    fn open_chat(&mut self, target: Result<Destination, &'static str>, client: Client) {
+        self.error.clear();
+        match target {
+            Ok(target) => {
+                #[cfg(test)]
+                {
+                    self.opened = Some(target.url(client));
+                }
+                #[cfg(not(test))]
+                if let Err(message) = target.open(client) {
+                    self.error = message.into();
+                }
+            }
+            Err(message) => self.error = message.into(),
+        }
     }
     fn start(
         &mut self,
@@ -215,30 +262,32 @@ impl Ember {
             });
         }
     }
-    fn logged_in(&mut self, ctx: &Context, account: Account) {
-        if let Some(pic) = account
-            .avatar
-            .as_deref()
-            .and_then(|b| texture(ctx, "avatar", b))
-        {
-            self.pictures.insert("me".into(), pic);
+    fn logged_in(&mut self, ctx: &Context, mut account: Account) {
+        if let Some(pic) = account.avatar.take() {
+            self.pictures.load(ctx, "me".into(), &pic);
         }
         let items: Vec<_> = account
             .guilds
-            .iter()
-            .filter_map(|g| Some((g.id.clone(), g.icon.clone()?)))
+            .iter_mut()
+            .filter_map(|g| Some((g.id.clone(), g.icon.take()?)))
             .collect();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(4);
         self.icons = Some(rx);
         self.stop_icons = Cancel::default();
         let stop = self.stop_icons.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            if items.is_empty() {
+                return;
+            }
+            let Some(cdn) = discord::cdn() else {
+                return;
+            };
             for (id, hash) in items {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(bytes) = discord::picture("icons", &id, &hash) {
+                if let Some(bytes) = discord::picture(&cdn, "icons", &id, &hash) {
                     if tx.send((id, bytes)).is_err() {
                         break;
                     }
@@ -247,15 +296,15 @@ impl Ember {
             }
         });
         self.data.client_id = account.client_id.clone();
-        self.save_data();
         self.account = Some(account);
-        self.page = Page::Home;
+        self.switch(Page::Home);
+        self.save_data();
     }
     fn logout(&mut self) {
         self.stop_icons.store(true, Ordering::Relaxed);
         self.icons = None;
         self.account = None;
-        self.pictures.clear();
+        self.pictures = pictures::Pictures::default();
         self.hooks.clear();
         self.posted.clear();
         self.drafts.retain(|p, _| matches!(p, Page::Local(_)));
@@ -264,9 +313,7 @@ impl Ember {
     fn poll(&mut self, ctx: &Context) {
         if let Some(rx) = &self.icons {
             while let Ok((id, bytes)) = rx.try_recv() {
-                if let Some(t) = texture(ctx, &id, &bytes) {
-                    self.pictures.insert(id, t);
-                }
+                self.pictures.load(ctx, id, &bytes);
             }
         }
         let Some(task) = &self.task else {
@@ -288,15 +335,18 @@ impl Ember {
                     .and_then(|a| a.guilds.iter().position(|g| g.id == hook.guild_id))
                 {
                     self.hooks.insert(i, Arc::new(hook));
-                    self.switch(Page::Server(i));
+                    self.switch(Page::Webhook(i));
                 }
             }
             Ok(Reply::Sent(i, text)) => {
-                let page = Page::Server(i);
+                let page = Page::Webhook(i);
                 if self.drafts.get(&page) == Some(&text) {
                     self.drafts.remove(&page);
                 }
                 self.posted.entry(i).or_default().push(Note::new(text));
+                if self.page == page {
+                    self.history.page = 0;
+                }
             }
         }
     }
@@ -306,41 +356,8 @@ impl eframe::App for Ember {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.poll(ctx);
         #[cfg(feature = "preview")]
-        if let Some(path) = self.preview.clone() {
-            if path.contains("local") {
-                self.page = Page::Local(0);
-            }
-            if path.contains("quick") {
-                self.page = Page::Local(0);
-                self.open_switcher();
-            }
-            self.help = path.contains("help");
-            self.token_mode = path.contains("token");
-            if ctx.cumulative_pass_nr() > 4
-                && let Some(img) = ctx.input(|i| {
-                    i.events.iter().find_map(|e| {
-                        if let Event::Screenshot { image, .. } = e {
-                            Some(image.clone())
-                        } else {
-                            None
-                        }
-                    })
-                })
-            {
-                let bytes: Vec<_> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
-                image::save_buffer(
-                    path,
-                    &bytes,
-                    img.width() as u32,
-                    img.height() as u32,
-                    image::ColorType::Rgba8,
-                )
-                .unwrap();
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else {
-                ctx.send_viewport_cmd(ViewportCommand::Screenshot);
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
+        if let Some(mode) = self.preview.clone() {
+            self.preview(ctx, &mode);
         }
         self.draw(ctx);
     }
@@ -349,9 +366,9 @@ impl eframe::App for Ember {
 impl Ember {
     fn draw(&mut self, ctx: &Context) {
         let signin = self.page == Page::Home && self.account.is_none();
-        if !signin
-            && !self.help
+        if !self.help
             && self.adding.is_none()
+            && self.quick.is_none()
             && self.confirm.is_none()
             && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K))
         {
@@ -372,6 +389,7 @@ impl Ember {
                     self.signin_screen(ui, r);
                     return;
                 }
+                self.poster = None;
                 let x = if self.account.is_some() { 296. } else { 234. };
                 self.sidebar(ui, x, r.height());
                 if self.page == Page::Home && self.account.is_none() {
@@ -424,9 +442,7 @@ impl Ember {
                 content.min.y += 52.;
                 match self.page {
                     Page::Home => self.servers(ui, content),
-                    Page::Server(i) if !self.hooks.contains_key(&i) => {
-                        self.server_info(ui, content, i)
-                    }
+                    Page::Server(i) => self.server_info(ui, content, i),
                     _ => self.chat(ui, content),
                 }
             });

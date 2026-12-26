@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{
+    fs::File,
+    io::{BufReader, BufWriter, Write},
+    path::PathBuf,
+};
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Channel {
@@ -22,14 +26,25 @@ impl Note {
     }
 }
 #[derive(Serialize, Deserialize)]
+pub struct Shortcut {
+    pub user: String,
+    pub guild: String,
+    pub channel: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Data {
     pub client_id: String,
     pub channels: Vec<Channel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shortcuts: Vec<Shortcut>,
 }
 impl Default for Data {
     fn default() -> Self {
         Self {
             client_id: std::env::var("DISCORD_CLIENT_ID").unwrap_or_default(),
+            shortcuts: Vec::new(),
             channels: ["general", "ideas", "links"]
                 .iter()
                 .map(|name| Channel {
@@ -47,9 +62,29 @@ fn file() -> std::io::Result<PathBuf> {
     Ok(dir.join("workspace.json"))
 }
 impl Data {
+    pub fn save_shortcut(&mut self, user: &str, guild: &str, channel: &str, name: &str) {
+        let name = name.trim().trim_start_matches('#').trim();
+        let name = if name.is_empty() { channel } else { name };
+        let name = name.chars().take(40).collect::<String>();
+        if let Some(item) = self
+            .shortcuts
+            .iter_mut()
+            .find(|s| s.user == user && s.guild == guild && s.channel == channel)
+        {
+            item.name = name;
+        } else {
+            self.shortcuts.push(Shortcut {
+                user: user.into(),
+                guild: guild.into(),
+                channel: channel.into(),
+                name,
+            });
+        }
+    }
+
     pub fn load() -> std::io::Result<Self> {
-        match std::fs::read(file()?) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        match File::open(file()?) {
+            Ok(input) => Ok(serde_json::from_reader(BufReader::new(input))?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -57,7 +92,11 @@ impl Data {
     pub fn save(&self) -> std::io::Result<()> {
         let path = file()?;
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        {
+            let mut writer = BufWriter::new(File::create(&tmp)?);
+            serde_json::to_writer(&mut writer, self)?;
+            writer.flush()?;
+        }
         std::fs::rename(tmp, path)
     }
     pub fn add_channel(&mut self, raw: &str) -> Option<usize> {
@@ -97,5 +136,21 @@ mod tests {
         let copy: Data = serde_json::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
         assert_eq!(copy.channels[i].name, "new-channel");
         assert_eq!(copy.channels[i].notes[0].body, "One two three");
+    }
+
+    #[test]
+    fn upgrades_legacy_workspaces_and_updates_shortcuts_in_place() {
+        let legacy = br#"{"client_id":"","channels":[{"name":"links","notes":[]}]}"#;
+        let mut data: Data = serde_json::from_slice(legacy).unwrap();
+        assert!(data.shortcuts.is_empty());
+        data.save_shortcut("user-a", "guild", "channel", "one");
+        data.save_shortcut("user-a", "guild", "channel", "  #renamed ");
+        data.save_shortcut("user-b", "guild", "channel", "two");
+        let copy: Data =
+            serde_json::from_reader(serde_json::to_vec(&data).unwrap().as_slice()).unwrap();
+        assert_eq!(copy.channels[0].name, "links");
+        assert_eq!(copy.shortcuts.len(), 2);
+        assert_eq!(copy.shortcuts[0].name, "renamed");
+        assert_eq!(copy.shortcuts[1].name, "two");
     }
 }

@@ -137,7 +137,11 @@ pub fn input(
             .hint_text(RichText::new(hint).color(MUTED))
             .frame(false)
             .vertical_align(Align::Center)
-            .char_limit(if secret { usize::MAX } else { 2048 })
+            .char_limit(match (id, secret) {
+                (_, true) => 16_384,
+                ("shortcut-name", _) => 40,
+                _ => 2048,
+            })
             .desired_width(r.width() - 24.),
     );
     if secret && let Some(mut state) = TextEdit::load_state(ui.ctx(), res.id) {
@@ -171,10 +175,14 @@ pub fn short(s: &str, n: usize) -> String {
         s.to_owned()
     }
 }
-pub fn avatar(ui: &Ui, r: Rect, name: &str, img: Option<&TextureHandle>, i: usize) {
+pub fn avatar(ui: &Ui, r: Rect, name: &str, img: Option<(&TextureHandle, Rect)>, i: usize) {
     let rad = r.width() * 0.36;
-    if let Some(t) = img {
-        picture(ui, r, t, rad);
+    if let Some((t, uv)) = img {
+        Image::new(t)
+            .uv(uv)
+            .fit_to_exact_size(r.size())
+            .rounding(rad)
+            .paint_at(ui, r);
     } else {
         fill(
             ui,
